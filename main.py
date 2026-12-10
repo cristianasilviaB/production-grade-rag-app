@@ -1,30 +1,42 @@
 import logging
+import uuid
+import os
+import datetime
 from fastapi import FastAPI
 import inngest
 import inngest.fast_api
 from dotenv import load_dotenv
-import uuid
-import os
-import datetime
-from inngest.experimental import ai
+from google import genai
+from google.genai import types
+
 from data_loader import load_and_chunk_pdf, embed_texts
 from vector_db import QdrantStorage
-from custom_types import RAGChunkAndSrc, RAGUpsertResult, RAGSearchResult, RAGQueryResult
+from custom_types import RAGQueryResult, RAGSearchResult, RAGUpsertResult, RAGChunkAndSrc
 
 load_dotenv()
 
-inngest_client=inngest.Inngest(
+gemini_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+inngest_client = inngest.Inngest(
     app_id="rag_app",
     logger=logging.getLogger("uvicorn"),
     is_production=False,
-    serializer=inngest.PydanticSerializer()
+    serializer=inngest.PydanticSerializer(),
 )
 
-@inngest_client.create_function(
-    fn_id="RAG: Inngest PDF",
-    trigger=inngest.TriggerEvent(event="rag/ingest_pdf")
-    )
 
+@inngest_client.create_function(
+    fn_id="RAG: Ingest PDF",
+    trigger=inngest.TriggerEvent(event="rag/ingest_pdf"),
+    throttle=inngest.Throttle(
+        limit=2, period=datetime.timedelta(minutes=1)
+    ),
+    rate_limit=inngest.RateLimit(
+        limit=1,
+        period=datetime.timedelta(hours=4),
+        key="event.data.source_id",
+    ),
+)
 async def rag_ingest_pdf(ctx: inngest.Context):
     def _load(ctx: inngest.Context) -> RAGChunkAndSrc:
         pdf_path = ctx.event.data["pdf_path"]
@@ -45,7 +57,51 @@ async def rag_ingest_pdf(ctx: inngest.Context):
     ingested = await ctx.step.run("embed-and-upsert", lambda: _upsert(chunks_and_src), output_type=RAGUpsertResult)
     return ingested.model_dump()
 
-app=FastAPI(title="Production-Grade RAG App", version="1.0.0")
+
+@inngest_client.create_function(
+    fn_id="RAG: Query PDF",
+    trigger=inngest.TriggerEvent(event="rag/query_pdf_ai"),
+)
+async def rag_query_pdf_ai(ctx: inngest.Context):
+    def _search(question: str, top_k: int = 5) -> RAGSearchResult:
+        query_vec = embed_texts([question])[0]
+        store = QdrantStorage()
+        found = store.search(query_vec, top_k)
+        return RAGSearchResult(contexts=found["contexts"], sources=found["sources"])
+
+    question = ctx.event.data["question"]
+    top_k = int(ctx.event.data.get("top_k", 5))
+
+    found = await ctx.step.run("embed-and-search", lambda: _search(question, top_k), output_type=RAGSearchResult)
+
+    context_block = "\n\n".join(f"- {c}" for c in found.contexts)
+    user_content = (
+        "Use the following context to answer the question.\n\n"
+        f"Context:\n{context_block}\n\n"
+        f"Question: {question}\n"
+        "Answer concisely using the context above."
+    )
+
+    def _generate_answer() -> str:
+        response = gemini_client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=user_content,
+            config=types.GenerateContentConfig(
+                system_instruction="You answer questions using only the provided context.",
+                temperature=0.2,
+                max_output_tokens=1024,
+            ),
+        )
+        return response.text.strip()
+
+    answer = await ctx.step.run("llm-answer", _generate_answer)
+    return RAGQueryResult(
+        answer=answer,
+        sources=found.sources,
+        num_contexts=len(found.contexts),
+    ).model_dump()
 
 
-inngest.fast_api.serve(app, inngest_client,[rag_ingest_pdf])
+app = FastAPI(title="Production-Grade RAG App", version="1.0.0")
+
+inngest.fast_api.serve(app, inngest_client, [rag_ingest_pdf, rag_query_pdf_ai])
